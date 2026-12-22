@@ -28,6 +28,196 @@ jobs:
           sed -i 's/"arm64-v8a", "x86_64"/"arm64-v8a"/' lib/build.gradle.kts
           grep -q TERRY app/src/main/res/values/strings.xml
           grep -q com.thegininda.terry app/build.gradle.kts
+      - name: Add the screen reader
+        working-directory: examples/llama.android
+        run: |
+          mkdir -p app/src/main/res/xml
+          cat > app/src/main/java/com/example/llama/TerryService.kt <<'TERRY_EOF'
+          package com.example.llama
+
+          import android.accessibilityservice.AccessibilityService
+          import android.content.ClipData
+          import android.content.ClipboardManager
+          import android.graphics.Color
+          import android.graphics.PixelFormat
+          import android.graphics.Rect
+          import android.graphics.drawable.GradientDrawable
+          import android.view.Gravity
+          import android.view.View
+          import android.view.WindowManager
+          import android.view.accessibility.AccessibilityEvent
+          import android.view.accessibility.AccessibilityNodeInfo
+          import android.widget.Button
+          import android.widget.Toast
+          import com.arm.aichat.AiChat
+          import com.arm.aichat.InferenceEngine
+          import kotlinx.coroutines.*
+          import kotlinx.coroutines.flow.toList
+
+          private const val SYS = "You control an Android phone. Reply with only the number of the element to tap. If a pop-up blocks the screen, dismiss it first. If the target is not on screen, reply SCROLL."
+
+          class TerryService : AccessibilityService() {
+              companion object {
+                  var goal = ""
+                  var running = false
+              }
+              private class Element(val type: String, val label: String, val box: Rect)
+
+              private val scope = MainScope()
+              private val wm by lazy { getSystemService(WindowManager::class.java) }
+              private var button: Button? = null
+              private var busy = false
+
+              override fun onServiceConnected() {
+                  running = true
+                  button = Button(this).apply { text = "TERRY"; setOnClickListener { look() } }
+                  wm.addView(button, params(-2, -2, 0).apply { gravity = Gravity.END or Gravity.CENTER_VERTICAL })
+              }
+
+              private fun params(w: Int, h: Int, extra: Int) = WindowManager.LayoutParams(
+                  w, h, WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                  WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or extra, PixelFormat.TRANSLUCENT
+              )
+
+              private fun clean(s: CharSequence?) =
+                  s?.toString()?.replace('\n', ' ')?.replace('"', '\'')?.trim()?.take(40).orEmpty()
+
+              private fun textOf(n: AccessibilityNodeInfo): String {
+                  val own = clean(n.text).ifEmpty { clean(n.contentDescription) }
+                  if (own.isNotEmpty()) return own
+                  for (i in 0 until n.childCount) {
+                      val child = n.getChild(i) ?: continue
+                      if (!child.isClickable) textOf(child).let { if (it.isNotEmpty()) return it }
+                  }
+                  return ""
+              }
+
+              private fun read(n: AccessibilityNodeInfo, inside: Boolean, out: MutableList<Element>) {
+                  if (out.size >= 80) return
+                  val tap = n.isClickable || n.isEditable
+                  if (n.isVisibleToUser && n.isEnabled) {
+                      val box = Rect().also { n.getBoundsInScreen(it) }
+                      if (tap) {
+                          val id = n.viewIdResourceName?.substringAfterLast('/') ?: "unknown"
+                          out.add(Element(n.className?.toString()?.substringAfterLast('.') ?: "View",
+                              textOf(n).ifEmpty { "(no label) id=$id" }, box))
+                      } else if (!inside && clean(n.text).isNotEmpty()) {
+                          out.add(Element("Text", clean(n.text), box))
+                      }
+                  }
+                  for (i in 0 until n.childCount) n.getChild(i)?.let { read(it, inside || tap, out) }
+              }
+
+              private fun say(s: String) = Toast.makeText(this, s, Toast.LENGTH_LONG).show()
+
+              private fun look() {
+                  if (busy) return
+                  val engine = AiChat.getInferenceEngine(applicationContext)
+                  if (goal.isBlank() || engine.state.value !is InferenceEngine.State.ModelReady) {
+                      return say("Open TERRY, load the model and save a goal first.")
+                  }
+                  val els = mutableListOf<Element>()
+                  rootInActiveWindow?.let { read(it, false, els) }
+                  if (els.isEmpty()) return say("I can't read this screen.")
+                  val screen = els.mapIndexed { i, e -> "[${i + 1}] ${e.type} \"${e.label}\"" }.joinToString("\n")
+                  val prompt = "$SYS\n\nGoal: $goal\nScreen:\n$screen"
+                  busy = true
+                  button?.text = "..."
+                  scope.launch {
+                      try {
+                          val start = System.currentTimeMillis()
+                          val answer = engine.sendUserPrompt(prompt, 6).toList().joinToString("").trim()
+                          val secs = (System.currentTimeMillis() - start) / 1000
+                          getSystemService(ClipboardManager::class.java)
+                              .setPrimaryClip(ClipData.newPlainText("TERRY", "$prompt\nANSWER: $answer"))
+                          val n = Regex("\\d+").find(answer)?.value?.toIntOrNull()
+                          val pick = n?.let { els.getOrNull(it - 1) }
+                          if (pick == null) say("TERRY says: $answer (${secs}s)")
+                          else {
+                              say("I would tap [$n] ${pick.label} (${secs}s)")
+                              outline(pick.box)
+                          }
+                      } catch (e: Exception) {
+                          say("Error: ${e.message}")
+                      } finally {
+                          busy = false
+                          button?.text = "TERRY"
+                      }
+                  }
+              }
+
+              private fun outline(box: Rect) {
+                  val view = View(this).apply {
+                      background = GradientDrawable().apply { setStroke(10, Color.RED) }
+                  }
+                  val flags = WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                      WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
+                  wm.addView(view, params(box.width(), box.height(), flags).apply {
+                      gravity = Gravity.TOP or Gravity.START
+                      x = box.left
+                      y = box.top
+                      layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                  })
+                  scope.launch {
+                      delay(4000)
+                      wm.removeView(view)
+                  }
+              }
+
+              override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
+              override fun onInterrupt() {}
+              override fun onDestroy() {
+                  running = false
+                  button?.let { wm.removeView(it) }
+                  scope.cancel()
+                  super.onDestroy()
+              }
+          }
+          TERRY_EOF
+          cat > app/src/main/res/xml/terry_service.xml <<'TERRY_EOF'
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityEventTypes="typeWindowStateChanged"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:accessibilityFlags="flagReportViewIds"
+              android:canRetrieveWindowContent="true" />
+          TERRY_EOF
+          cat > /tmp/patch.py <<'TERRY_EOF'
+          import re
+          def sub(f, old, new):
+              s = open(f).read()
+              assert old in s, (f, old)
+              open(f, "w").write(s.replace(old, new, 1))
+
+          c = "lib/src/main/cpp/ai_chat.cpp"
+          s = open(c).read()
+          i = s.index("InferenceEngineImpl_processUserPrompt(")
+          j = s.index("reset_short_term_states();", i)
+          open(c, "w").write(s[:j] + "reset_long_term_states();\n    " + s[j:])
+
+          m = "app/src/main/java/com/example/llama/MainActivity.kt"
+          sub(m, "                handleUserInput()\n", """                TerryService.goal = userInputEt.text.toString()
+                          Toast.makeText(this, "Goal saved. Open any app and tap TERRY.", Toast.LENGTH_LONG).show()
+                          if (!TerryService.running) startActivity(android.content.Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS))
+          """)
+          sub(m, "engine = AiChat.getInferenceEngine(applicationContext)\n", """engine = AiChat.getInferenceEngine(applicationContext)
+                      if (engine.state.value is InferenceEngine.State.ModelReady) withContext(Dispatchers.Main) {
+                          isModelReady = true
+                          userInputEt.isEnabled = true
+                          userInputEt.hint = "Type a goal"
+                      }
+          """)
+          sub(m, "val modelName = metadata.filename() + FILE_EXTENSION_GGUF", 'val modelName = uri.lastPathSegment!!.replace(Regex("[^A-Za-z0-9]"), "_") + FILE_EXTENSION_GGUF')
+          sub(m, "        engine.destroy()\n", "")
+          sub(m, '"Type and send a message!"', '"Type a goal"')
+
+          sub("app/src/main/AndroidManifest.xml", "    </application>", """        <service android:name=".TerryService" android:exported="false"
+                      android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                      <intent-filter><action android:name="android.accessibilityservice.AccessibilityService" /></intent-filter>
+                      <meta-data android:name="android.accessibilityservice" android:resource="@xml/terry_service" />
+                  </service>
+              </application>""")
+          TERRY_EOF
+          python3 /tmp/patch.py
       - name: Build
         working-directory: examples/llama.android
         run: bash ./gradlew :app:assembleDebug --no-daemon
