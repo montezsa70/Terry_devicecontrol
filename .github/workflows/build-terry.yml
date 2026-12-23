@@ -218,6 +218,20 @@ jobs:
               </application>""")
           TERRY_EOF
           python3 /tmp/patch.py
+      - name: Use the training prompt format and greedy answers
+        working-directory: examples/llama.android
+        run: |
+          python3 - <<'PY'
+          f = "lib/src/main/cpp/ai_chat.cpp"
+          s = open(f).read()
+          old = "formatted_user_prompt = chat_add_and_format(ROLE_USER, user_prompt);"
+          new = 'formatted_user_prompt = "<start_of_turn>user\\n" + formatted_user_prompt + "<end_of_turn>\\n<start_of_turn>model\\n";'
+          assert old in s
+          s = s.replace(old, new)
+          old = "DEFAULT_SAMPLER_TEMP    = 0.3f"
+          assert old in s
+          open(f, "w").write(s.replace(old, "DEFAULT_SAMPLER_TEMP    = 0.0f"))
+          PY
       - name: Build
         working-directory: examples/llama.android
         run: bash ./gradlew :app:assembleDebug --no-daemon
