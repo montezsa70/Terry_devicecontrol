@@ -241,6 +241,32 @@ jobs:
           sed -i 's/current_position + user_prompt_size + n_predict/current_position + n_predict/' lib/src/main/cpp/ai_chat.cpp
           grep -q GGML_CPU_REPACK=OFF lib/build.gradle.kts
           grep -q 'current_position + n_predict' lib/src/main/cpp/ai_chat.cpp
+      - name: Check the model file on the phone
+        working-directory: examples/llama.android
+        run: |
+          python3 - <<'PY'
+          def sub(f, old, new):
+              s = open(f).read()
+              assert old in s, old
+              open(f, "w").write(s.replace(old, new, 1))
+          d = "app/src/main/java/com/example/llama/"
+          sub(d + "MainActivity.kt", "loadModel(modelName, modelFile)\n\n                    withContext(Dispatchers.Main) {\n", """loadModel(modelName, modelFile)
+
+                    val md = java.security.MessageDigest.getInstance("SHA-256")
+                    modelFile.inputStream().use { s ->
+                        val buf = ByteArray(1 shl 20)
+                        while (true) { val n = s.read(buf); if (n < 0) break; md.update(buf, 0, n) }
+                    }
+                    val hash = md.digest().joinToString("") { b -> "%02x".format(b) }
+                    val result = if (hash == "bfa2932273674e64b3700839d03612bc93e549cda829828565f086bb64b660ae") "MATCH" else "NO MATCH"
+                    TerryService.check = "MODEL CHECK: $result ${hash.take(12)} ${modelFile.length()} bytes"
+
+                    withContext(Dispatchers.Main) {
+                        ggufTv.text = TerryService.check
+          """)
+          sub(d + "TerryService.kt", 'var goal = ""', 'var goal = ""\n        var check = ""')
+          sub(d + "TerryService.kt", '"$prompt\\nANSWER: $answer"', '"$prompt\\nANSWER: $answer\\n$check"')
+          PY
       - name: Build
         working-directory: examples/llama.android
         run: bash ./gradlew :app:assembleDebug --no-daemon
