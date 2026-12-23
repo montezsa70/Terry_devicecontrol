@@ -232,6 +232,15 @@ jobs:
           assert old in s
           open(f, "w").write(s.replace(old, "DEFAULT_SAMPLER_TEMP    = 0.0f"))
           PY
+      - name: Use plain CPU maths and cap the answer length
+        working-directory: examples/llama.android
+        run: |
+          sed -i 's/-DGGML_BACKEND_DL=ON/-DGGML_BACKEND_DL=OFF/' lib/build.gradle.kts
+          sed -i 's/-DGGML_CPU_ALL_VARIANTS=ON/-DGGML_CPU_ALL_VARIANTS=OFF -DGGML_CPU_REPACK=OFF/' lib/build.gradle.kts
+          sed -i 's/arguments += "-DGGML_CPU_ALL_VARIANTS=OFF -DGGML_CPU_REPACK=OFF"/arguments += listOf("-DGGML_CPU_ALL_VARIANTS=OFF", "-DGGML_CPU_REPACK=OFF", "-DGGML_CPU_ARM_ARCH=armv8.2-a+dotprod")/' lib/build.gradle.kts
+          sed -i 's/current_position + user_prompt_size + n_predict/current_position + n_predict/' lib/src/main/cpp/ai_chat.cpp
+          grep -q GGML_CPU_REPACK=OFF lib/build.gradle.kts
+          grep -q 'current_position + n_predict' lib/src/main/cpp/ai_chat.cpp
       - name: Build
         working-directory: examples/llama.android
         run: bash ./gradlew :app:assembleDebug --no-daemon
