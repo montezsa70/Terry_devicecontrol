@@ -133,7 +133,8 @@ jobs:
                       if (tap) {
                           val label = textOf(n)
                           val id = n.viewIdResourceName?.substringAfterLast('/') ?: "unknown"
-                          out.add(Element(type, label.ifEmpty { "(no label) id=$id" }, box, n, isSelected(n), label.isEmpty()))
+                          if (label.isNotEmpty() || id != "unknown" || type == "Switch")
+                              out.add(Element(type, label.ifEmpty { "(no label) id=$id" }, box, n, isSelected(n), label.isEmpty()))
                       } else if (!inside && clean(n.text).isNotEmpty()) {
                           out.add(Element("Text", clean(n.text), box, n, false, false))
                       }
@@ -374,6 +375,39 @@ jobs:
                         ggufTv.text = TerryService.check
           """)
           PY
+      - name: Make each answer faster
+        working-directory: examples/llama.android
+        run: |
+          sed -i 's/N_THREADS_MAX           = 4/N_THREADS_MAX           = 2/' lib/src/main/cpp/ai_chat.cpp
+          grep -q 'N_THREADS_MAX           = 2' lib/src/main/cpp/ai_chat.cpp
+          cat > /tmp/cache.py <<'TERRY_EOF'
+          f = "lib/src/main/cpp/ai_chat.cpp"
+          s = open(f).read()
+          def sub(old, new):
+              global s
+              assert old in s, old
+              s = s.replace(old, new, 1)
+          i = s.index("InferenceEngineImpl_processUserPrompt(")
+          j = s.index("reset_long_term_states();", i)
+          s = s[:j] + "reset_long_term_states(false);" + s[j + len("reset_long_term_states();"):]
+          sub("    if (decode_tokens_in_batches(g_context, g_batch, user_tokens, current_position, true)) {", """    // Reuse the part of the last prompt that is identical (the fixed instruction).
+              static llama_tokens previous;
+              auto *memory = llama_get_memory(g_context);
+              size_t common = 0;
+              while (common < previous.size() && common + 1 < user_tokens.size() && previous[common] == user_tokens[common]) common++;
+              if (common == 0 || llama_memory_seq_pos_max(memory, 0) < (llama_pos) common - 1 ||
+                  !llama_memory_seq_rm(memory, 0, (llama_pos) common, -1)) {
+                  llama_memory_clear(memory, false);
+                  common = 0;
+              }
+              previous = user_tokens;
+              LOGw("Reusing %d of %d prompt tokens", (int) common, (int) user_tokens.size());
+              const llama_tokens rest(user_tokens.begin() + common, user_tokens.end());
+
+              if (decode_tokens_in_batches(g_context, g_batch, rest, (llama_pos) common, true)) {""")
+          open(f, "w").write(s)
+          TERRY_EOF
+          python3 /tmp/cache.py
       - name: Build
         working-directory: examples/llama.android
         run: bash ./gradlew :app:assembleDebug --no-daemon
