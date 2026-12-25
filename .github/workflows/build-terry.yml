@@ -48,6 +48,9 @@ jobs:
           import android.view.accessibility.AccessibilityEvent
           import android.view.accessibility.AccessibilityNodeInfo
           import android.widget.Button
+          import android.widget.EditText
+          import android.widget.LinearLayout
+          import android.widget.TextView
           import android.widget.Toast
           import com.arm.aichat.AiChat
           import com.arm.aichat.InferenceEngine
@@ -56,28 +59,52 @@ jobs:
 
           private const val SYS = "You control an Android phone. Reply with only the number of the element to tap. If a pop-up blocks the screen, dismiss it first. If the target is not on screen, reply SCROLL."
 
+          // Words that always need a Yes from the person before TERRY taps.
+          private val RISKY = Regex(
+              "\\b(send|pay|buy|purchase|order|checkout|subscribe|transfer|delete|remove|erase|clear|format|reset|empty|install|uninstall|update|download|call|dial|post|publish|share|submit|confirm|allow|permit|permissions?|accept|agree|yes|ok|okay|continue|start trial|sign ?out|log ?out|sign ?in|log ?in|power|restart|shut ?down|block|report|turn off|disable\\b)",
+              RegexOption.IGNORE_CASE
+          )
+          private val SENSITIVE_APP = Regex("bank|wallet|pay|money|finance|capitec|fnb|absa|nedbank|tyme", RegexOption.IGNORE_CASE)
+
           class TerryService : AccessibilityService() {
               companion object {
                   var goal = ""
+                  var check = ""
                   var running = false
               }
-              private class Element(val type: String, val label: String, val box: Rect)
+              private class Element(
+                  val type: String, val label: String, val box: Rect, val node: AccessibilityNodeInfo,
+                  val selected: Boolean, val unnamed: Boolean
+              )
 
               private val scope = MainScope()
               private val wm by lazy { getSystemService(WindowManager::class.java) }
+              private val names by lazy { getSharedPreferences("terry_names", MODE_PRIVATE) }
               private var button: Button? = null
-              private var busy = false
+              private var panel: View? = null
+              private var job: Job? = null
 
               override fun onServiceConnected() {
                   running = true
-                  button = Button(this).apply { text = "TERRY"; setOnClickListener { look() } }
+                  button = Button(this).apply {
+                      text = "TERRY"
+                      setOnClickListener {
+                          if (job?.isActive == true) {
+                              job?.cancel()
+                              text = "WAIT"
+                              say("Stopped. TERRY will not tap.")
+                          } else if (panel == null) look()
+                      }
+                  }
                   wm.addView(button, params(-2, -2, 0).apply { gravity = Gravity.END or Gravity.CENTER_VERTICAL })
               }
 
-              private fun params(w: Int, h: Int, extra: Int) = WindowManager.LayoutParams(
+              private fun params(w: Int, h: Int, extra: Int, focusable: Boolean = false) = WindowManager.LayoutParams(
                   w, h, WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-                  WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or extra, PixelFormat.TRANSLUCENT
+                  (if (focusable) 0 else WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE) or extra, PixelFormat.TRANSLUCENT
               )
+
+              private fun say(s: String) = Toast.makeText(this, s, Toast.LENGTH_LONG).show()
 
               private fun clean(s: CharSequence?) =
                   s?.toString()?.replace('\n', ' ')?.replace('"', '\'')?.trim()?.take(40).orEmpty()
@@ -92,64 +119,149 @@ jobs:
                   return ""
               }
 
+              private fun isSelected(n: AccessibilityNodeInfo): Boolean =
+                  n.isSelected || (0 until n.childCount).any { i ->
+                      n.getChild(i)?.let { !it.isClickable && isSelected(it) } == true
+                  }
+
               private fun read(n: AccessibilityNodeInfo, inside: Boolean, out: MutableList<Element>) {
                   if (out.size >= 80) return
                   val tap = n.isClickable || n.isEditable
                   if (n.isVisibleToUser && n.isEnabled) {
                       val box = Rect().also { n.getBoundsInScreen(it) }
+                      val type = n.className?.toString()?.substringAfterLast('.') ?: "View"
                       if (tap) {
+                          val label = textOf(n)
                           val id = n.viewIdResourceName?.substringAfterLast('/') ?: "unknown"
-                          out.add(Element(n.className?.toString()?.substringAfterLast('.') ?: "View",
-                              textOf(n).ifEmpty { "(no label) id=$id" }, box))
+                          out.add(Element(type, label.ifEmpty { "(no label) id=$id" }, box, n, isSelected(n), label.isEmpty()))
                       } else if (!inside && clean(n.text).isNotEmpty()) {
-                          out.add(Element("Text", clean(n.text), box))
+                          out.add(Element("Text", clean(n.text), box, n, false, false))
                       }
                   }
                   for (i in 0 until n.childCount) n.getChild(i)?.let { read(it, inside || tap, out) }
               }
 
-              private fun say(s: String) = Toast.makeText(this, s, Toast.LENGTH_LONG).show()
+              private fun screenElements(): List<Element> {
+                  val out = mutableListOf<Element>()
+                  rootInActiveWindow?.let { read(it, false, out) }
+                  return out
+              }
+
+              // The closest named thing on screen, to describe an unnamed button.
+              private fun near(e: Element, all: List<Element>): String = all
+                  .filter { it !== e && !it.unnamed }
+                  .minByOrNull {
+                      val dx = (it.box.centerX() - e.box.centerX()).toLong()
+                      val dy = (it.box.centerY() - e.box.centerY()).toLong()
+                      dx * dx + dy * dy
+                  }?.label ?: "nothing"
+
+              private fun key(pkg: String, e: Element, all: List<Element>) = "$pkg|${e.label}|${near(e, all)}"
 
               private fun look() {
-                  if (busy) return
                   val engine = AiChat.getInferenceEngine(applicationContext)
                   if (goal.isBlank() || engine.state.value !is InferenceEngine.State.ModelReady) {
-                      return say("Open TERRY, load the model and save a goal first.")
+                      return say("Open TERRY, load the model and save a goal first. If you just stopped it, wait a moment.")
                   }
-                  val els = mutableListOf<Element>()
-                  rootInActiveWindow?.let { read(it, false, els) }
+                  val pkg = rootInActiveWindow?.packageName?.toString().orEmpty()
+                  val els = screenElements()
                   if (els.isEmpty()) return say("I can't read this screen.")
-                  val screen = els.mapIndexed { i, e -> "[${i + 1}] ${e.type} \"${e.label}\"" }.joinToString("\n")
+                  // Some screens mark many tiles as selected. Only trust a single mark.
+                  val oneSelected = els.count { it.selected } == 1
+                  val screen = els.mapIndexed { i, e ->
+                      val remembered = if (e.unnamed) names.getString(key(pkg, e, els), null) else null
+                      "[${i + 1}] ${e.type} \"${remembered ?: e.label}\"" + if (oneSelected && e.selected) " (selected)" else ""
+                  }.joinToString("\n")
                   val prompt = "$SYS\n\nGoal: $goal\nScreen:\n$screen"
-                  busy = true
-                  button?.text = "..."
-                  scope.launch {
+                  button?.text = "STOP"
+                  job = scope.launch {
                       try {
                           val start = System.currentTimeMillis()
                           val answer = engine.sendUserPrompt(prompt, 6).toList().joinToString("").trim()
+                          ensureActive()
                           val secs = (System.currentTimeMillis() - start) / 1000
                           getSystemService(ClipboardManager::class.java)
-                              .setPrimaryClip(ClipData.newPlainText("TERRY", "$prompt\nANSWER: $answer"))
-                          val n = Regex("\\d+").find(answer)?.value?.toIntOrNull()
-                          val pick = n?.let { els.getOrNull(it - 1) }
-                          if (pick == null) say("TERRY says: $answer (${secs}s)")
-                          else {
-                              say("I would tap [$n] ${pick.label} (${secs}s)")
-                              outline(pick.box)
+                              .setPrimaryClip(ClipData.newPlainText("TERRY", "$prompt\nANSWER: $answer\nSECONDS: $secs\n$check"))
+                          val index = (Regex("\\d+").find(answer)?.value?.toIntOrNull() ?: 0) - 1
+                          val pick = els.getOrNull(index)
+                          if (pick == null) {
+                              say("TERRY says: $answer (${secs}s)")
+                              return@launch
                           }
+                          val known = if (pick.unnamed) names.getString(key(pkg, pick, els), null) else null
+                          val name = known ?: pick.label
+                          val ask = (pick.unnamed && known == null) || RISKY.containsMatchIn(name) ||
+                              SENSITIVE_APP.containsMatchIn(pkg) || pick.type == "Switch"
+                          outline(pick.box)
+                          if (ask) {
+                              confirm(pkg, index, pick, els, name, pick.unnamed && known == null)
+                          } else {
+                              say("Tapping $name in 2 seconds (${secs}s). Press STOP to cancel.")
+                              delay(2000)
+                              tap(pkg, index, pick)
+                          }
+                      } catch (e: CancellationException) {
+                          throw e
                       } catch (e: Exception) {
                           say("Error: ${e.message}")
                       } finally {
-                          busy = false
                           button?.text = "TERRY"
                       }
                   }
               }
 
-              private fun outline(box: Rect) {
-                  val view = View(this).apply {
-                      background = GradientDrawable().apply { setStroke(10, Color.RED) }
+              // Read the screen again and only tap if the same thing is still in the same place.
+              private fun tap(pkg: String, index: Int, pick: Element) {
+                  val now = screenElements().getOrNull(index)
+                  if (rootInActiveWindow?.packageName?.toString().orEmpty() != pkg ||
+                      now == null || now.label != pick.label || now.box != pick.box
+                  ) return say("The screen changed, so I did not tap.")
+                  if (!now.node.performAction(AccessibilityNodeInfo.ACTION_CLICK)) say("I couldn't tap that.")
+              }
+
+              private fun confirm(pkg: String, index: Int, pick: Element, els: List<Element>, name: String, unnamed: Boolean) {
+                  val box = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(40, 40, 40, 40)
+                      setBackgroundColor(Color.WHITE)
                   }
+                  val input = EditText(this).apply {
+                      hint = "What is this button? (optional)"
+                      setTextColor(Color.BLACK)
+                      setHintTextColor(Color.GRAY)
+                  }
+                  fun close() {
+                      panel?.let { wm.removeView(it) }
+                      panel = null
+                  }
+                  box.addView(TextView(this).apply {
+                      setTextColor(Color.BLACK)
+                      textSize = 16f
+                      text = if (unnamed) "Tap the unnamed button near \"${near(pick, els)}\"?" else "Tap \"$name\"?"
+                  })
+                  if (unnamed) box.addView(input)
+                  box.addView(Button(this).apply {
+                      text = "Yes, tap"
+                      setOnClickListener {
+                          val typed = clean(input.text)
+                          if (unnamed && typed.isNotEmpty()) names.edit().putString(key(pkg, pick, els), typed).apply()
+                          close()
+                          job = scope.launch {
+                              delay(700)
+                              tap(pkg, index, pick)
+                          }
+                      }
+                  })
+                  box.addView(Button(this).apply {
+                      text = "No"
+                      setOnClickListener { close() }
+                  })
+                  panel = box
+                  wm.addView(box, params(-1, -2, 0, unnamed).apply { gravity = Gravity.BOTTOM })
+              }
+
+              private fun outline(box: Rect) {
+                  val view = View(this).apply { background = GradientDrawable().apply { setStroke(10, Color.RED) } }
                   val flags = WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
                       WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
                   wm.addView(view, params(box.width(), box.height(), flags).apply {
@@ -168,6 +280,7 @@ jobs:
               override fun onInterrupt() {}
               override fun onDestroy() {
                   running = false
+                  panel?.let { wm.removeView(it) }
                   button?.let { wm.removeView(it) }
                   scope.cancel()
                   super.onDestroy()
@@ -260,29 +373,6 @@ jobs:
                     withContext(Dispatchers.Main) {
                         ggufTv.text = TerryService.check
           """)
-          sub(d + "TerryService.kt", 'var goal = ""', 'var goal = ""\n        var check = ""')
-          sub(d + "TerryService.kt", '"$prompt\\nANSWER: $answer"', '"$prompt\\nANSWER: $answer\\n$check"')
-          PY
-      - name: Mark the selected tab
-        working-directory: examples/llama.android
-        run: |
-          python3 - <<'PY'
-          f = "app/src/main/java/com/example/llama/TerryService.kt"
-          s = open(f).read()
-          def sub(old, new):
-              global s
-              assert old in s, old
-              s = s.replace(old, new, 1)
-          sub("val box: Rect)", "val box: Rect, val selected: Boolean = false)")
-          sub('textOf(n).ifEmpty { "(no label) id=$id" }, box))', 'textOf(n).ifEmpty { "(no label) id=$id" }, box, isSelected(n)))')
-          sub("    private fun say(", """    private fun isSelected(n: AccessibilityNodeInfo): Boolean =
-              n.isSelected || (0 until n.childCount).any { i ->
-                  n.getChild(i)?.let { !it.isClickable && isSelected(it) } == true
-              }
-
-              private fun say(""")
-          sub(r'\"${e.label}\""', r'\"${e.label}\"" + if (e.selected) " (selected)" else ""')
-          open(f, "w").write(s)
           PY
       - name: Build
         working-directory: examples/llama.android
