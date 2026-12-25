@@ -232,14 +232,10 @@ jobs:
           assert old in s
           open(f, "w").write(s.replace(old, "DEFAULT_SAMPLER_TEMP    = 0.0f"))
           PY
-      - name: Use plain CPU maths and cap the answer length
+      - name: Cap the answer length
         working-directory: examples/llama.android
         run: |
-          sed -i 's/-DGGML_BACKEND_DL=ON/-DGGML_BACKEND_DL=OFF/' lib/build.gradle.kts
-          sed -i 's/-DGGML_CPU_ALL_VARIANTS=ON/-DGGML_CPU_ALL_VARIANTS=OFF -DGGML_CPU_REPACK=OFF/' lib/build.gradle.kts
-          sed -i 's/arguments += "-DGGML_CPU_ALL_VARIANTS=OFF -DGGML_CPU_REPACK=OFF"/arguments += listOf("-DGGML_CPU_ALL_VARIANTS=OFF", "-DGGML_CPU_REPACK=OFF", "-DGGML_CPU_ARM_ARCH=armv8.2-a+dotprod")/' lib/build.gradle.kts
           sed -i 's/current_position + user_prompt_size + n_predict/current_position + n_predict/' lib/src/main/cpp/ai_chat.cpp
-          grep -q GGML_CPU_REPACK=OFF lib/build.gradle.kts
           grep -q 'current_position + n_predict' lib/src/main/cpp/ai_chat.cpp
       - name: Check the model file on the phone
         working-directory: examples/llama.android
@@ -258,7 +254,7 @@ jobs:
                         while (true) { val n = s.read(buf); if (n < 0) break; md.update(buf, 0, n) }
                     }
                     val hash = md.digest().joinToString("") { b -> "%02x".format(b) }
-                    val result = if (hash == "bfa2932273674e64b3700839d03612bc93e549cda829828565f086bb64b660ae") "MATCH" else "NO MATCH"
+                    val result = if (hash == "8055d85bc097302f3651daccbee4fc07c0d62038eeffc50860870701ddd99c65") "MATCH" else "NO MATCH"
                     TerryService.check = "MODEL CHECK: $result ${hash.take(12)} ${modelFile.length()} bytes"
 
                     withContext(Dispatchers.Main) {
@@ -266,6 +262,27 @@ jobs:
           """)
           sub(d + "TerryService.kt", 'var goal = ""', 'var goal = ""\n        var check = ""')
           sub(d + "TerryService.kt", '"$prompt\\nANSWER: $answer"', '"$prompt\\nANSWER: $answer\\n$check"')
+          PY
+      - name: Mark the selected tab
+        working-directory: examples/llama.android
+        run: |
+          python3 - <<'PY'
+          f = "app/src/main/java/com/example/llama/TerryService.kt"
+          s = open(f).read()
+          def sub(old, new):
+              global s
+              assert old in s, old
+              s = s.replace(old, new, 1)
+          sub("val box: Rect)", "val box: Rect, val selected: Boolean = false)")
+          sub('textOf(n).ifEmpty { "(no label) id=$id" }, box))', 'textOf(n).ifEmpty { "(no label) id=$id" }, box, isSelected(n)))')
+          sub("    private fun say(", """    private fun isSelected(n: AccessibilityNodeInfo): Boolean =
+              n.isSelected || (0 until n.childCount).any { i ->
+                  n.getChild(i)?.let { !it.isClickable && isSelected(it) } == true
+              }
+
+              private fun say(""")
+          sub(r'\"${e.label}\""', r'\"${e.label}\"" + if (e.selected) " (selected)" else ""')
+          open(f, "w").write(s)
           PY
       - name: Build
         working-directory: examples/llama.android
