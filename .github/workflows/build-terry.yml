@@ -55,7 +55,7 @@ jobs:
           import com.arm.aichat.AiChat
           import com.arm.aichat.InferenceEngine
           import kotlinx.coroutines.*
-          import kotlinx.coroutines.flow.toList
+          import kotlinx.coroutines.flow.collect
 
           private const val SYS = "You control an Android phone. Reply with only the number of the element to tap. If a pop-up blocks the screen, dismiss it first. If the target is not on screen, reply SCROLL."
 
@@ -178,11 +178,18 @@ jobs:
                   job = scope.launch {
                       try {
                           val start = System.currentTimeMillis()
-                          val answer = engine.sendUserPrompt(prompt, 6).toList().joinToString("").trim()
+                          var first = 0L
+                  val pieces = StringBuilder()
+                  engine.sendUserPrompt(prompt, 6).collect {
+                      if (first == 0L) first = System.currentTimeMillis()
+                      pieces.append(it)
+                  }
+                  val answer = pieces.toString().trim()
+                  val writing = if (first == 0L) 0.0 else (System.currentTimeMillis() - first) / 1000.0
                           ensureActive()
                           val secs = (System.currentTimeMillis() - start) / 1000
                           getSystemService(ClipboardManager::class.java)
-                              .setPrimaryClip(ClipData.newPlainText("TERRY", "$prompt\nANSWER: $answer\nSECONDS: $secs\n$check"))
+                              .setPrimaryClip(ClipData.newPlainText("TERRY", "$prompt\nANSWER: $answer\nSECONDS: $secs\n${android.system.Os.getenv("TERRY_STATS")}\nWRITING: $writing s\n$check"))
                           val index = (Regex("\\d+").find(answer)?.value?.toIntOrNull() ?: 0) - 1
                           val pick = els.getOrNull(index)
                           if (pick == null) {
@@ -404,7 +411,14 @@ jobs:
               LOGw("Reusing %d of %d prompt tokens", (int) common, (int) user_tokens.size());
               const llama_tokens rest(user_tokens.begin() + common, user_tokens.end());
 
+              const int64_t read_start = llama_time_us();
+          
               if (decode_tokens_in_batches(g_context, g_batch, rest, (llama_pos) common, true)) {""")
+          sub("    current_position += user_prompt_size;\n", """    char stats[96];
+              snprintf(stats, sizeof(stats), "REUSED: %d of %d tokens, READING: %.1f s", (int) common, (int) user_tokens.size(), (llama_time_us() - read_start) / 1e6);
+              setenv("TERRY_STATS", stats, 1);
+              current_position += user_prompt_size;
+          """)
           open(f, "w").write(s)
           TERRY_EOF
           python3 /tmp/cache.py
